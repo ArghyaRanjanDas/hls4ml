@@ -1782,6 +1782,168 @@ class DACombinational(Layer):
         self.add_output_variable(shape)
 
 
+class HEPTAttention(Layer):
+    """HEPT (Heterogeneous Edge-Point Transformer) attention layer.
+
+    Implements the full HEPT pipeline: LayerNorm -> QKV projection -> LSH hashing ->
+    Bucket sort -> Index select -> Attention -> Unsort -> Normalize -> Linear output.
+    """
+
+    _expected_attributes = [
+        # Architecture dimensions
+        Attribute('seq_len'),
+        Attribute('embed_dim'),
+        Attribute('num_head'),
+        Attribute('dim_per_head'),
+        Attribute('num_hashes'),
+        Attribute('coords_dim'),
+        Attribute('block_size'),
+        Attribute('num_w_per_dist'),
+        # Parallelism / reuse factors
+        Attribute('par_factor'),
+        Attribute('par_factor_sort'),
+        Attribute('inter_reuse_factor'),
+        Attribute('qkv_reuse_factor'),
+        # LayerNorm config
+        Attribute('inv_sqrt_table_size', value_type=int, default=1024),
+        Attribute('inv_sqrt_range', value_type=int, default=4),
+        # E2LSH config
+        Attribute('exp_table_size', value_type=int, default=1024),
+        Attribute('exp_range', value_type=int, default=16),
+        # Weights
+        WeightAttribute('layer_norm_weight'),
+        WeightAttribute('layer_norm_bias'),
+        WeightAttribute('q_weight'),
+        WeightAttribute('k_weight'),
+        WeightAttribute('v_weight'),
+        WeightAttribute('sqrt_w'),
+        WeightAttribute('alpha'),
+        WeightAttribute('out_linear_weight'),
+        WeightAttribute('out_linear_bias'),
+        # Type attributes for intermediate precisions
+        TypeAttribute('norm_out'),
+        TypeAttribute('prepare_qk'),
+        TypeAttribute('combined_shift_out'),
+        TypeAttribute('sorted_index'),
+        TypeAttribute('batched_index_select_out'),
+        TypeAttribute('qkv_res_out_denom'),
+        TypeAttribute('qkv_res_out_so'),
+        TypeAttribute('unsort_out_o'),
+        TypeAttribute('unsort_out_logits'),
+        TypeAttribute('o_divide_logits_out'),
+        # Accumulator and table types
+        TypeAttribute('norm_accum'),
+        TypeAttribute('all_weight'),
+        TypeAttribute('all_layers_accum'),
+        TypeAttribute('e2lsh_exp_table'),
+        TypeAttribute('hash_mul_accum'),
+        TypeAttribute('norm_sum'),
+        TypeAttribute('norm_sum_sqr'),
+        TypeAttribute('norm_mean'),
+    ]
+
+    def initialize(self):
+        embed_dim = self.attributes['embed_dim']
+        seq_len = self.attributes['seq_len']
+        num_head = self.attributes['num_head']
+        dim_per_head = self.attributes['dim_per_head']
+        num_hashes = self.attributes['num_hashes']
+        coords_dim = self.attributes['coords_dim']
+
+        # Output shape matches input: [seq_len, embed_dim]
+        shape = [seq_len, embed_dim]
+        self.add_output_variable(shape)
+
+        # Set type attributes from model default precision if not already set
+        default_precision, _ = self.model.config.get_precision(self, var='result')
+        # Intermediate types default to model precision
+        for type_name in [
+            'norm_out_t', 'prepare_qk_t', 'combined_shift_out_t',
+            'batched_index_select_out_t', 'qkv_res_out_denom_t', 'qkv_res_out_so_t',
+            'unsort_out_o_t', 'unsort_out_logits_t', 'o_divide_logits_out_t',
+            'all_weight_t',
+        ]:
+            if self.get_attr(type_name) is None:
+                self.set_attr(type_name, NamedType(f'{self.name}_{type_name}', default_precision))
+
+        # sorted_index needs unsigned int type
+        if self.get_attr('sorted_index_t') is None:
+            self.set_attr('sorted_index_t', NamedType(
+                f'{self.name}_sorted_index_t',
+                IntegerPrecisionType(width=10, signed=False)
+            ))
+
+        # Accumulator types with wider precision
+        if self.get_attr('norm_accum_t') is None:
+            self.set_attr('norm_accum_t', NamedType(
+                f'{self.name}_norm_accum_t',
+                FixedPrecisionType(width=32, integer=10, signed=True)
+            ))
+        if self.get_attr('all_layers_accum_t') is None:
+            self.set_attr('all_layers_accum_t', NamedType(
+                f'{self.name}_all_layers_accum_t',
+                FixedPrecisionType(width=62, integer=38, signed=True)
+            ))
+        if self.get_attr('e2lsh_exp_table_t') is None:
+            self.set_attr('e2lsh_exp_table_t', NamedType(
+                f'{self.name}_e2lsh_exp_table_t',
+                FixedPrecisionType(width=64, integer=20, signed=False,
+                                   rounding_mode='RND_CONV', saturation_mode='SAT')
+            ))
+        if self.get_attr('hash_mul_accum_t') is None:
+            self.set_attr('hash_mul_accum_t', NamedType(
+                f'{self.name}_hash_mul_accum_t',
+                FixedPrecisionType(width=32, integer=16, signed=True,
+                                   rounding_mode='RND_CONV', saturation_mode='WRAP')
+            ))
+        # Norm intermediate types
+        for norm_type in ['norm_sum_t', 'norm_sum_sqr_t', 'norm_mean_t']:
+            if self.get_attr(norm_type) is None:
+                self.set_attr(norm_type, NamedType(
+                    f'{self.name}_{norm_type}',
+                    FixedPrecisionType(width=18, integer=8, signed=True,
+                                       rounding_mode='RND_CONV', saturation_mode='WRAP')
+                ))
+
+        # Add weight variables
+        self.add_weights_variable(
+            name='layer_norm_weight', var_name='layer_norm1_weight{index}',
+            data='layer_norm_weight'
+        )
+        self.add_weights_variable(
+            name='layer_norm_bias', var_name='layer_norm1_bias{index}',
+            data='layer_norm_bias'
+        )
+        self.add_weights_variable(
+            name='q_weight', var_name='q_weight{index}',
+            data='q_weight'
+        )
+        self.add_weights_variable(
+            name='k_weight', var_name='k_weight{index}',
+            data='k_weight'
+        )
+        self.add_weights_variable(
+            name='v_weight', var_name='v_weight{index}',
+            data='v_weight'
+        )
+        self.add_weights_variable(
+            name='sqrt_w', var_name='sqrt_w{index}',
+            data='sqrt_w'
+        )
+        self.add_weights_variable(
+            name='alpha', var_name='alpha{index}',
+            data='alpha'
+        )
+        self.add_weights_variable(
+            name='out_linear_weight', var_name='out_linear_weight{index}',
+            data='out_linear_weight'
+        )
+        self.add_weights_variable(
+            name='out_linear_bias', var_name='out_linear_bias{index}',
+            data='out_linear_bias'
+        )
+
+
 layer_map = {
     'Input': Input,
     'InputLayer': Input,
@@ -1860,6 +2022,7 @@ layer_map = {
     # TensorFlow-specific layers:
     'BiasAdd': BiasAdd,
     'DACombinational': DACombinational,
+    'HEPTAttention': HEPTAttention,
 }
 
 

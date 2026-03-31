@@ -23,6 +23,7 @@ from hls4ml.model.layers import (
     Embedding,
     GarNet,
     GarNetStack,
+    HEPTAttention,
     Layer,
     LayerNormalization,
     Pooling1D,
@@ -775,6 +776,25 @@ class VivadoBackend(FPGABackend):
     @layer_optimizer(GarNetStack)
     def init_garnet_stack(self, layer):
         self.init_garnet(layer)
+
+    @layer_optimizer(HEPTAttention)
+    def init_hept_attention(self, layer):
+        # HEPTAttention uses array-of-streams I/O with scalar types.
+        # NOTE: The io_stream pass runs AFTER layer_optimizer and will convert
+        # I/O variables to PackedType streams. The HEPT function template uses
+        # scalar intermediate types (defined on the layer) for all template
+        # params. The I/O type mismatch (nnet::array vs scalar) is a known
+        # limitation - users need to ensure the generated I/O typedefs in
+        # defines.h are manually adjusted to scalar types, or we provide a
+        # post-streaming pass to fix this. For now, store stream array sizes.
+        layer.set_attr('x_stream_size',
+                        layer.get_attr('embed_dim') * layer.get_attr('par_factor'))
+        layer.set_attr('coords_stream_size',
+                        layer.get_attr('coords_dim') * layer.get_attr('par_factor'))
+        layer.set_attr('shifts_stream_size',
+                        layer.get_attr('num_head') * layer.get_attr('num_hashes') * layer.get_attr('par_factor_sort'))
+        layer.set_attr('out_stream_size',
+                        layer.get_attr('embed_dim') * layer.get_attr('par_factor'))
 
     @layer_optimizer(EinsumDense)
     def init_einsum_dense(self, layer: EinsumDense) -> None:

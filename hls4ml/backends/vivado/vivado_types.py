@@ -57,6 +57,25 @@ class VivadoStreamVariableConverter(StreamVariableConverter):
 
 # endregion
 
+# region StreamArrayVariable (for HEPT-style array-of-streams I/O)
+
+
+class VivadoStreamArrayVariableDefinition(VariableDefinition):
+    """Variable definition for arrays of HLS streams (e.g. hls::stream<type> name[N]).
+
+    Used by HEPT attention layers where I/O uses arrays of scalar-typed streams
+    rather than a single stream of packed nnet::array types.
+    """
+
+    def definition_cpp(self, name_suffix='', as_reference=False):
+        # Both as parameter and declaration: hls::stream<type> name[N]
+        return 'hls::stream<{type}> {name}{suffix}[{size}]'.format(
+            type=self.type.name, name=self.name, suffix=name_suffix, size=self.stream_array_size
+        )
+
+
+# endregion
+
 # region InplaceStreamVariable
 
 
